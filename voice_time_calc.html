@@ -255,7 +255,7 @@
 <header>
   <h1>⏱️ 勤務時間 音声入力</h1>
   <p>「8時から13時」のように話すと時間数を自動計算します</p>
-  <p style="font-size:11px;opacity:0.6;">v5（2026-11-30 修正版4）</p>
+  <p style="font-size:11px;opacity:0.6;">v6（2026-11-30 修正版5）</p>
 </header>
 
 <div class="container">
@@ -274,7 +274,7 @@
       <input type="text" id="manualInput" placeholder="例：8時から13時15分" style="font-size:16px;padding:12px;">
       <button id="manualAddBtn" style="padding:12px 18px;">追加</button>
     </div>
-    <div style="font-size:12px;color:#6b7280;margin-top:6px;">確実な方法：上の欄をタップ → キーボードの🎤で「8時から13時」と話す → 欄から離れると自動で追加されます</div>
+    <div style="font-size:12px;color:#6b7280;margin-top:6px;">使い方：欄をタップ → キーボードの🎤で話す →「追加」を押す（キーボードは開いたまま次へ進めます）。「8時から13時、10時から12時」のように続けると、まとめて追加されます</div>
   </div>
 
   <div class="stats">
@@ -434,6 +434,22 @@ function deleteEntry(id){
   renderList();
 }
 
+// テキストから時間範囲をすべて拾って一括追加する。
+// 「8時から13時、10時から12時」のように複数話しても全部入る。
+// 1件も拾えなかった場合は、従来どおり丸ごと1件として追加する（エラー表示用）。
+// 戻り値：拾えた件数（0なら丸ごと追加した）
+function addFromText(text){
+  const normalized = text.replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  const re = /([0-9一二三四五六七八九十〇]+)\s*時\s*(半|[0-9一二三四五六七八九十〇]+\s*分)?\s*(?:から|〜|~|-)\s*([0-9一二三四五六七八九十〇]+)\s*時\s*(半|[0-9一二三四五六七八九十〇]+\s*分)?/g;
+  const matches = [...normalized.matchAll(re)];
+  if(matches.length === 0){
+    addEntry(text);
+    return 0;
+  }
+  matches.forEach(m => addEntry(m[0]));
+  return matches.length;
+}
+
 function renderList(){
   try{
     localStorage.setItem('vtc_entries_v1', JSON.stringify({entries: entries, idCounter: idCounter}));
@@ -503,11 +519,16 @@ totalBtn.addEventListener('click', () => {
   totalSub.textContent = `（${validEntries.length}件を合計、認識できなかった項目 ${entries.length - validEntries.length}件は除外）`;
 });
 
+// 「追加」を押しても入力欄からフォーカスを外さない（キーボードを開いたままにする）
+manualAddBtn.addEventListener('touchstart', (e) => { e.preventDefault(); }, {passive: false});
+manualAddBtn.addEventListener('mousedown', (e) => { e.preventDefault(); });
+
 manualAddBtn.addEventListener('click', () => {
   const val = manualInput.value.trim();
   if(!val) return;
-  addEntry(val);
+  addFromText(val);
   manualInput.value = '';
+  manualInput.focus();
 });
 manualInput.addEventListener('keydown', (e) => {
   if(e.key === 'Enter'){
@@ -518,8 +539,7 @@ manualInput.addEventListener('keydown', (e) => {
 manualInput.addEventListener('blur', () => {
   const val = manualInput.value.trim();
   if(!val) return;
-  if(parseTimeExpression(val).ok){
-    addEntry(val);
+  if(addFromText(val) > 0){
     manualInput.value = '';
   }
 });
@@ -587,7 +607,7 @@ function startSession(){
       errorLog.textContent = '';
       logEvent('結果OK');
       heardBox.textContent = '✅ ' + final;
-      addEntry(final.trim());
+      addFromText(final.trim());
       micHint.textContent = '入力しました。続ける場合はもう一度タップ';
       // 終了イベントが来ない場合に備え、ボタン状態だけ自動で戻す
       endWatchTimer = setTimeout(() => {
