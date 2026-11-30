@@ -255,7 +255,7 @@
 <header>
   <h1>⏱️ 勤務時間 音声入力</h1>
   <p>「8時から13時」のように話すと時間数を自動計算します</p>
-  <p style="font-size:11px;opacity:0.6;">v2（2026-11-30 修正版）</p>
+  <p style="font-size:11px;opacity:0.6;">v3（2026-11-30 修正版2）</p>
 </header>
 
 <div class="container">
@@ -269,6 +269,7 @@
     <div class="mic-hint" id="micHint">タップして連続音声入力開始</div>
     <div class="heard-box" id="heardBox"></div>
     <div id="errorLog" style="font-size:12px;color:var(--red);min-height:16px;margin-top:4px;"></div>
+    <div id="debugLog" style="font-size:11px;color:#6b7280;margin-top:2px;word-break:break-all;"></div>
     <div class="manual-row">
       <input type="text" id="manualInput" placeholder="例：8時から13時15分">
       <button id="manualAddBtn">追加</button>
@@ -522,6 +523,14 @@ let watchdogTimer = null;
 let lastError = null;         // 直近のエラーコード
 let consecutiveErrors = 0;    // 結果が出ないまま続いたエラーの回数
 const errorLog = document.getElementById('errorLog');
+const debugLog = document.getElementById('debugLog');
+let eventTrail = [];
+let forceTimer = null;
+function logEvent(s){
+  eventTrail.push(s);
+  if(eventTrail.length > 8) eventTrail.shift();
+  debugLog.textContent = '状態: ' + eventTrail.join(' → ');
+}
 let startRetryCount = 0;      // onstartが来ない再試行の回数
 
 const HARD_ERRORS = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'];
@@ -554,6 +563,8 @@ function startSession(){
   if(!SR) return;
   const mySession = ++sessionId;
   lastError = null;
+  if(forceTimer){ clearTimeout(forceTimer); forceTimer = null; }
+  logEvent('start');
 
   const rec = new SR();
   recognition = rec;
@@ -569,6 +580,7 @@ function startSession(){
     if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
     startRetryCount = 0;
     recognizing = true;
+    logEvent('開始');
     micBtn.classList.add('listening');
     micHint.textContent = '聞き取り中…（話し終えたら自動で次へ）';
   };
@@ -591,14 +603,32 @@ function startSession(){
     if(final){
       consecutiveErrors = 0;
       errorLog.textContent = '';
+      logEvent('結果OK');
       heardBox.textContent = '✅ ' + final;
       addEntry(final.trim());
+      // iOSでは結果のあと終了イベントが来ないことがあるため、
+      // こちらから区切り、来なければ見限って作り直す
+      forceTimer = setTimeout(() => {
+        forceTimer = null;
+        if(mySession !== sessionId) return;
+        try{ rec.stop(); }catch(e){}
+        forceTimer = setTimeout(() => {
+          forceTimer = null;
+          if(mySession !== sessionId || !listening) return;
+          sessionId++;
+          recognition = null;
+          recognizing = false;
+          logEvent('強制再開');
+          startSession();
+        }, 1500);
+      }, 300);
     }
   };
 
   rec.onerror = (event) => {
     if(mySession !== sessionId) return;
     lastError = event.error;
+    logEvent('エラー:' + event.error);
     if(event.error !== 'no-speech' && event.error !== 'aborted'){
       consecutiveErrors++;
       errorLog.textContent = '⚠️ 直近のエラー: ' + event.error + '（' + consecutiveErrors + '回連続）';
@@ -608,6 +638,8 @@ function startSession(){
 
   rec.onend = () => {
     if(mySession !== sessionId) return;
+    if(forceTimer){ clearTimeout(forceTimer); forceTimer = null; }
+    logEvent('終了');
     recognizing = false;
     recognition = null;
     if(!listening) return;
