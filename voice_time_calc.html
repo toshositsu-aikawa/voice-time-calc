@@ -255,7 +255,7 @@
 <header>
   <h1>⏱️ 勤務時間 音声入力</h1>
   <p>「8時から13時」のように話すと時間数を自動計算します</p>
-  <p style="font-size:11px;opacity:0.6;">v3（2026-11-30 修正版2）</p>
+  <p style="font-size:11px;opacity:0.6;">v4（2026-11-30 修正版3）</p>
 </header>
 
 <div class="container">
@@ -266,7 +266,7 @@
 
   <div class="mic-card">
     <button id="micBtn">🎤</button>
-    <div class="mic-hint" id="micHint">タップして連続音声入力開始</div>
+    <div class="mic-hint" id="micHint">タップして音声入力</div>
     <div class="heard-box" id="heardBox"></div>
     <div id="errorLog" style="font-size:12px;color:var(--red);min-height:16px;margin-top:4px;"></div>
     <div id="debugLog" style="font-size:11px;color:#6b7280;margin-top:2px;word-break:break-all;"></div>
@@ -512,77 +512,47 @@ manualInput.addEventListener('keydown', (e) => {
 });
 
 // ---------- 音声認識 ----------
-// iPhone Safari対策：使い終わった認識インスタンスを再startしても再開しない
-// ことがあるため、再開のたびにインスタンスを作り直す方式にする。
-let listening = false;        // ユーザーが「聞き取りモード」をONにしているか
-let recognizing = false;      // 現在のインスタンスが動作中か
-let recognition = null;       // 現在のインスタンス
-let sessionId = 0;            // 古いインスタンスのイベントを無視するための番号
-let restartTimer = null;
+// iPhone(Chrome/Safari)では、プログラムからの自動再開が 'aborted' で
+// 弾かれ続けることが実機で確認できたため、「1タップ＝1件」の単発方式にする。
+// タップ起点のセッションは毎回安定して動いている。
+let listening = false;
+let recognizing = false;
+let recognition = null;
+let sessionId = 0;
 let watchdogTimer = null;
-let lastError = null;         // 直近のエラーコード
-let consecutiveErrors = 0;    // 結果が出ないまま続いたエラーの回数
+let endWatchTimer = null;
+
 const errorLog = document.getElementById('errorLog');
 const debugLog = document.getElementById('debugLog');
 let eventTrail = [];
-let forceTimer = null;
 function logEvent(s){
   eventTrail.push(s);
   if(eventTrail.length > 8) eventTrail.shift();
   debugLog.textContent = '状態: ' + eventTrail.join(' → ');
 }
-let startRetryCount = 0;      // onstartが来ない再試行の回数
-
-const HARD_ERRORS = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'];
 
 function speechSupported(){
   return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
 }
 
-function clearTimers(){
-  if(restartTimer){ clearTimeout(restartTimer); restartTimer = null; }
-  if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
-}
-
-function stopListening(message){
-  listening = false;
-  consecutiveErrors = 0;
-  clearTimers();
-  if(recognition){
-    try{ recognition.abort(); }catch(e){}
-    recognition = null;
-  }
-  recognizing = false;
-  micBtn.classList.remove('listening');
-  micHint.textContent = message || 'タップして連続音声入力開始';
-}
-
 function startSession(){
-  if(!listening) return;
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if(!SR) return;
   const mySession = ++sessionId;
-  lastError = null;
-  if(forceTimer){ clearTimeout(forceTimer); forceTimer = null; }
-  logEvent('start');
-
   const rec = new SR();
   recognition = rec;
   rec.lang = 'ja-JP';
   rec.interimResults = true;
-  // Safariはcontinuous:trueだと不安定になる既知の不具合があるため、
-  // 1区切り認識→新しいインスタンスで次を開始、を繰り返す方式にする
   rec.continuous = false;
   rec.maxAlternatives = 1;
+  logEvent('start');
 
   rec.onstart = () => {
     if(mySession !== sessionId) return;
     if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
-    startRetryCount = 0;
     recognizing = true;
-    logEvent('開始');
     micBtn.classList.add('listening');
-    micHint.textContent = '聞き取り中…（話し終えたら自動で次へ）';
+    micHint.textContent = '聞き取り中…話してください';
   };
 
   rec.onresult = (event) => {
@@ -601,99 +571,87 @@ function startSession(){
       heardBox.textContent = '🎙 ' + interim;
     }
     if(final){
-      consecutiveErrors = 0;
       errorLog.textContent = '';
       logEvent('結果OK');
       heardBox.textContent = '✅ ' + final;
       addEntry(final.trim());
-      // iOSでは結果のあと終了イベントが来ないことがあるため、
-      // こちらから区切り、来なければ見限って作り直す
-      forceTimer = setTimeout(() => {
-        forceTimer = null;
+      micHint.textContent = '入力しました。続ける場合はもう一度タップ';
+      // 終了イベントが来ない場合に備え、ボタン状態だけ自動で戻す
+      endWatchTimer = setTimeout(() => {
+        endWatchTimer = null;
         if(mySession !== sessionId) return;
-        try{ rec.stop(); }catch(e){}
-        forceTimer = setTimeout(() => {
-          forceTimer = null;
-          if(mySession !== sessionId || !listening) return;
-          sessionId++;
-          recognition = null;
-          recognizing = false;
-          logEvent('強制再開');
-          startSession();
-        }, 1500);
-      }, 300);
+        sessionId++;
+        recognition = null;
+        recognizing = false;
+        listening = false;
+        micBtn.classList.remove('listening');
+        logEvent('自動リセット');
+      }, 2000);
     }
   };
 
   rec.onerror = (event) => {
     if(mySession !== sessionId) return;
-    lastError = event.error;
     logEvent('エラー:' + event.error);
-    if(event.error !== 'no-speech' && event.error !== 'aborted'){
-      consecutiveErrors++;
-      errorLog.textContent = '⚠️ 直近のエラー: ' + event.error + '（' + consecutiveErrors + '回連続）';
-      micHint.textContent = '聞き取りエラー（' + event.error + '）';
+    if(event.error === 'not-allowed' || event.error === 'service-not-allowed'){
+      errorLog.textContent = '⚠️ エラー: ' + event.error + '（マイクの許可と、設定の「音声入力」を確認してください）';
+    } else if(event.error !== 'no-speech' && event.error !== 'aborted'){
+      errorLog.textContent = '⚠️ エラー: ' + event.error;
     }
   };
 
   rec.onend = () => {
     if(mySession !== sessionId) return;
-    if(forceTimer){ clearTimeout(forceTimer); forceTimer = null; }
+    if(endWatchTimer){ clearTimeout(endWatchTimer); endWatchTimer = null; }
     logEvent('終了');
     recognizing = false;
     recognition = null;
-    if(!listening) return;
-    // エラーが3回連続したら、無限に繰り返さず止めてコードを見せる
-    if(consecutiveErrors >= 3){
-      const code = lastError;
-      stopListening('音声認識が続けて失敗しました（エラー: ' + code + '）。少し待ってからもう一度タップしてください');
-      errorLog.textContent = '⚠️ 停止しました。エラー: ' + code;
-      return;
+    listening = false;
+    micBtn.classList.remove('listening');
+    if(micHint.textContent.indexOf('入力しました') < 0){
+      micHint.textContent = 'タップして音声入力';
     }
-    // iOSは短い間隔で認識を繰り返し開始すると制限がかかるため、
-    // エラー後は長めに間を空ける
-    const delay = consecutiveErrors > 0 ? 2000 : 900;
-    restartTimer = setTimeout(() => {
-      restartTimer = null;
-      startSession();
-    }, delay);
   };
 
   try{
     rec.start();
   }catch(e){
-    // start自体が失敗したら少し待って作り直す
-    consecutiveErrors++;
-    restartTimer = setTimeout(() => {
-      restartTimer = null;
-      startSession();
-    }, 1200);
+    listening = false;
+    micHint.textContent = '開始できませんでした。もう一度タップしてください';
     return;
   }
 
-  // onstartが来ないまま固まるケースへの見張り：作り直して1回だけ再試行
+  // onstartが来ないまま固まる場合の見張り
   watchdogTimer = setTimeout(() => {
     watchdogTimer = null;
-    if(mySession !== sessionId || !listening || recognizing) return;
-    try{ rec.abort(); }catch(e){}
+    if(mySession !== sessionId || recognizing) return;
     sessionId++;
+    try{ rec.abort(); }catch(err){}
     recognition = null;
-    if(startRetryCount < 1){
-      startRetryCount++;
-      startSession();
-    } else {
-      stopListening('音声認識を開始できませんでした。もう一度タップしてください');
-    }
+    listening = false;
+    micBtn.classList.remove('listening');
+    micHint.textContent = '開始できませんでした。もう一度タップしてください';
+    logEvent('開始タイムアウト');
   }, 2500);
 }
 
 micBtn.addEventListener('click', () => {
   if(!speechSupported()) return;
   if(listening){
-    stopListening();
+    sessionId++;
+    if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
+    if(endWatchTimer){ clearTimeout(endWatchTimer); endWatchTimer = null; }
+    if(recognition){
+      try{ recognition.abort(); }catch(e){}
+      recognition = null;
+    }
+    listening = false;
+    recognizing = false;
+    micBtn.classList.remove('listening');
+    micHint.textContent = 'タップして音声入力';
+    logEvent('手動停止');
   } else {
     listening = true;
-    startRetryCount = 0;
     heardBox.textContent = '';
     startSession();
   }
@@ -704,6 +662,7 @@ if(!speechSupported()){
   micBtn.disabled = true;
   micBtn.style.opacity = 0.5;
 }
+
 renderList();
 </script>
 
