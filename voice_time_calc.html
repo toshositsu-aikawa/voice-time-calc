@@ -255,7 +255,7 @@
 <header>
   <h1>⏱️ 勤務時間 音声入力</h1>
   <p>「8時から13時」のように話すと時間数を自動計算します</p>
-  <p style="font-size:11px;opacity:0.6;">v6（2026-11-30 修正版5）</p>
+  <p style="font-size:11px;opacity:0.6;">v7（2026-11-30 修正版6）</p>
 </header>
 
 <div class="container">
@@ -266,7 +266,7 @@
 
   <div class="mic-card">
     <button id="micBtn">🎤</button>
-    <div class="mic-hint" id="micHint">タップして音声入力</div>
+    <div class="mic-hint" id="micHint">タップして連続音声入力開始</div>
     <div class="heard-box" id="heardBox"></div>
     <div id="errorLog" style="font-size:12px;color:var(--red);min-height:16px;margin-top:4px;"></div>
     <div id="debugLog" style="font-size:11px;color:#6b7280;margin-top:2px;word-break:break-all;"></div>
@@ -545,15 +545,17 @@ manualInput.addEventListener('blur', () => {
 });
 
 // ---------- 音声認識 ----------
-// iPhone(Chrome/Safari)では、プログラムからの自動再開が 'aborted' で
-// 弾かれ続けることが実機で確認できたため、「1タップ＝1件」の単発方式にする。
-// タップ起点のセッションは毎回安定して動いている。
-let listening = false;
+// v7: 「1回開始したら、話すたびにそのまま追加され続ける」方式。
+// continuous=true の1セッションで複数の結果を受け取る（再開回数を最小化）。
+// セッションが切れた場合も、間隔を十分空けてから新しいインスタンスで再開する。
+let listening = false;        // 連続聞き取りモードがONか
 let recognizing = false;
 let recognition = null;
 let sessionId = 0;
+let restartTimer = null;
 let watchdogTimer = null;
-let endWatchTimer = null;
+let gotResult = false;        // 現セッションで結果が1件でも出たか
+let abortStreak = 0;          // 結果なしでabortedが続いた回数
 
 const errorLog = document.getElementById('errorLog');
 const debugLog = document.getElementById('debugLog');
@@ -568,15 +570,31 @@ function speechSupported(){
   return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
 }
 
+function stopListening(message){
+  listening = false;
+  if(restartTimer){ clearTimeout(restartTimer); restartTimer = null; }
+  if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
+  sessionId++;
+  if(recognition){
+    try{ recognition.abort(); }catch(e){}
+    recognition = null;
+  }
+  recognizing = false;
+  micBtn.classList.remove('listening');
+  micHint.textContent = message || 'タップして連続音声入力開始';
+}
+
 function startSession(){
+  if(!listening) return;
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if(!SR) return;
   const mySession = ++sessionId;
+  gotResult = false;
   const rec = new SR();
   recognition = rec;
   rec.lang = 'ja-JP';
   rec.interimResults = true;
-  rec.continuous = false;
+  rec.continuous = true;
   rec.maxAlternatives = 1;
   logEvent('start');
 
@@ -584,8 +602,9 @@ function startSession(){
     if(mySession !== sessionId) return;
     if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
     recognizing = true;
+    logEvent('開始');
     micBtn.classList.add('listening');
-    micHint.textContent = '聞き取り中…話してください';
+    micHint.textContent = '聞き取り中…続けて話してOK（止めるときはボタンをタップ）';
   };
 
   rec.onresult = (event) => {
@@ -604,22 +623,12 @@ function startSession(){
       heardBox.textContent = '🎙 ' + interim;
     }
     if(final){
+      gotResult = true;
+      abortStreak = 0;
       errorLog.textContent = '';
       logEvent('結果OK');
       heardBox.textContent = '✅ ' + final;
       addFromText(final.trim());
-      micHint.textContent = '入力しました。続ける場合はもう一度タップ';
-      // 終了イベントが来ない場合に備え、ボタン状態だけ自動で戻す
-      endWatchTimer = setTimeout(() => {
-        endWatchTimer = null;
-        if(mySession !== sessionId) return;
-        sessionId++;
-        recognition = null;
-        recognizing = false;
-        listening = false;
-        micBtn.classList.remove('listening');
-        logEvent('自動リセット');
-      }, 2000);
     }
   };
 
@@ -628,63 +637,67 @@ function startSession(){
     logEvent('エラー:' + event.error);
     if(event.error === 'not-allowed' || event.error === 'service-not-allowed'){
       errorLog.textContent = '⚠️ エラー: ' + event.error + '（マイクの許可と、設定の「音声入力」を確認してください）';
+      stopListening('音声認識を使えませんでした。設定を確認してください');
     } else if(event.error !== 'no-speech' && event.error !== 'aborted'){
       errorLog.textContent = '⚠️ エラー: ' + event.error;
+    }
+    if(event.error === 'aborted' && !gotResult){
+      abortStreak++;
     }
   };
 
   rec.onend = () => {
     if(mySession !== sessionId) return;
-    if(endWatchTimer){ clearTimeout(endWatchTimer); endWatchTimer = null; }
     logEvent('終了');
     recognizing = false;
     recognition = null;
-    listening = false;
-    micBtn.classList.remove('listening');
-    if(micHint.textContent.indexOf('入力しました') < 0){
-      micHint.textContent = 'タップして音声入力';
+    if(!listening) return;
+    // 結果なしのabortedが続く場合は、無理に再開を繰り返さない
+    if(abortStreak >= 2){
+      stopListening('再開がうまくいきませんでした。タップして再開してください');
+      return;
     }
+    // iOSはセッション終了直後の再開を弾くため、十分に間を空ける
+    const delay = gotResult ? 1200 : 3000;
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startSession();
+    }, delay);
   };
 
   try{
     rec.start();
   }catch(e){
-    listening = false;
-    micHint.textContent = '開始できませんでした。もう一度タップしてください';
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startSession();
+    }, 3000);
     return;
   }
 
   // onstartが来ないまま固まる場合の見張り
   watchdogTimer = setTimeout(() => {
     watchdogTimer = null;
-    if(mySession !== sessionId || recognizing) return;
+    if(mySession !== sessionId || !listening || recognizing) return;
     sessionId++;
     try{ rec.abort(); }catch(err){}
     recognition = null;
-    listening = false;
-    micBtn.classList.remove('listening');
-    micHint.textContent = '開始できませんでした。もう一度タップしてください';
     logEvent('開始タイムアウト');
-  }, 2500);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startSession();
+    }, 3000);
+  }, 4000);
 }
 
 micBtn.addEventListener('click', () => {
   if(!speechSupported()) return;
   if(listening){
-    sessionId++;
-    if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
-    if(endWatchTimer){ clearTimeout(endWatchTimer); endWatchTimer = null; }
-    if(recognition){
-      try{ recognition.abort(); }catch(e){}
-      recognition = null;
-    }
-    listening = false;
-    recognizing = false;
-    micBtn.classList.remove('listening');
-    micHint.textContent = 'タップして音声入力';
+    stopListening();
     logEvent('手動停止');
   } else {
     listening = true;
+    abortStreak = 0;
     heardBox.textContent = '';
     startSession();
   }
@@ -696,14 +709,6 @@ if(!speechSupported()){
   micBtn.style.opacity = 0.5;
 }
 
-try{
-  const saved = JSON.parse(localStorage.getItem('vtc_entries_v1') || 'null');
-  if(saved && Array.isArray(saved.entries)){
-    entries = saved.entries;
-    idCounter = (typeof saved.idCounter === 'number') ? saved.idCounter
-      : entries.reduce((m, e) => Math.max(m, e.id || 0), 0) + 1;
-  }
-}catch(e){}
 renderList();
 </script>
 
