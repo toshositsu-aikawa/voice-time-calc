@@ -509,33 +509,67 @@ manualInput.addEventListener('keydown', (e) => {
 });
 
 // ---------- 音声認識 ----------
-let recognition = null;
-let listening = false;       // ユーザーが「聞き取りモード」をONにしているか
-let recognizing = false;     // recognitionインスタンスが現在動作中か（start/stopの状態管理用）
+// iPhone Safari対策：使い終わった認識インスタンスを再startしても再開しない
+// ことがあるため、再開のたびにインスタンスを作り直す方式にする。
+let listening = false;        // ユーザーが「聞き取りモード」をONにしているか
+let recognizing = false;      // 現在のインスタンスが動作中か
+let recognition = null;       // 現在のインスタンス
+let sessionId = 0;            // 古いインスタンスのイベントを無視するための番号
+let restartTimer = null;
+let watchdogTimer = null;
+let lastError = null;         // 直近のエラーコード
+let startRetryCount = 0;      // onstartが来ない再試行の回数
 
-function setupRecognition(){
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if(!SR){
-    noSpeechWarning.style.display = 'block';
-    micBtn.disabled = true;
-    micBtn.style.opacity = 0.5;
-    return;
+const HARD_ERRORS = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'];
+
+function speechSupported(){
+  return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+}
+
+function clearTimers(){
+  if(restartTimer){ clearTimeout(restartTimer); restartTimer = null; }
+  if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
+}
+
+function stopListening(message){
+  listening = false;
+  clearTimers();
+  if(recognition){
+    try{ recognition.abort(); }catch(e){}
+    recognition = null;
   }
-  recognition = new SR();
-  recognition.lang = 'ja-JP';
-  recognition.interimResults = true;
-  // Safariはcontinuous:trueだと不安定になる既知の不具合があるため、
-  // 1区切り認識→自動で次を開始、を繰り返す方式にする
-  recognition.continuous = false;
-  recognition.maxAlternatives = 1;
+  recognizing = false;
+  micBtn.classList.remove('listening');
+  micHint.textContent = message || 'タップして連続音声入力開始';
+}
 
-  recognition.onstart = () => {
+function startSession(){
+  if(!listening) return;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR) return;
+  const mySession = ++sessionId;
+  lastError = null;
+
+  const rec = new SR();
+  recognition = rec;
+  rec.lang = 'ja-JP';
+  rec.interimResults = true;
+  // Safariはcontinuous:trueだと不安定になる既知の不具合があるため、
+  // 1区切り認識→新しいインスタンスで次を開始、を繰り返す方式にする
+  rec.continuous = false;
+  rec.maxAlternatives = 1;
+
+  rec.onstart = () => {
+    if(mySession !== sessionId) return;
+    if(watchdogTimer){ clearTimeout(watchdogTimer); watchdogTimer = null; }
+    startRetryCount = 0;
     recognizing = true;
     micBtn.classList.add('listening');
     micHint.textContent = '聞き取り中…（話し終えたら自動で次へ）';
   };
 
-  recognition.onresult = (event) => {
+  rec.onresult = (event) => {
+    if(mySession !== sessionId) return;
     let interim = '';
     let final = '';
     for(let i = event.resultIndex; i < event.results.length; i++){
@@ -555,56 +589,75 @@ function setupRecognition(){
     }
   };
 
-  recognition.onerror = (event) => {
+  rec.onerror = (event) => {
+    if(mySession !== sessionId) return;
+    lastError = event.error;
     if(event.error !== 'no-speech'){
-      micHint.textContent = '聞き取りエラーが発生しました';
+      micHint.textContent = '聞き取りエラー（' + event.error + '）';
     }
   };
 
-  recognition.onend = () => {
+  rec.onend = () => {
+    if(mySession !== sessionId) return;
     recognizing = false;
-    // 「聞き取りモード」がONのままなら、自動的に次の認識を再開する
-    if(listening){
-      try{
-        recognition.start();
-      }catch(e){
-        // 連続start呼び出しの競合対策：少し待ってから再試行
-        setTimeout(() => {
-          if(listening){
-            try{ recognition.start(); }catch(e2){}
-          }
-        }, 200);
-      }
-    } else {
-      micBtn.classList.remove('listening');
-      micHint.textContent = 'タップして連続音声入力開始';
+    recognition = null;
+    if(!listening) return;
+    // 権限系などの致命的なエラーでは自動再開を繰り返さない
+    if(lastError && HARD_ERRORS.indexOf(lastError) >= 0){
+      stopListening('音声認識を使えませんでした（エラー: ' + lastError + '）。マイクの許可と、設定の「音声入力」を確認してください');
+      return;
     }
+    // 少し間を空けて、新しいインスタンスで次を開始する
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startSession();
+    }, 350);
   };
+
+  try{
+    rec.start();
+  }catch(e){
+    // start自体が失敗したら少し待って作り直す
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startSession();
+    }, 350);
+    return;
+  }
+
+  // onstartが来ないまま固まるケースへの見張り：作り直して1回だけ再試行
+  watchdogTimer = setTimeout(() => {
+    watchdogTimer = null;
+    if(mySession !== sessionId || !listening || recognizing) return;
+    try{ rec.abort(); }catch(e){}
+    sessionId++;
+    recognition = null;
+    if(startRetryCount < 1){
+      startRetryCount++;
+      startSession();
+    } else {
+      stopListening('音声認識を開始できませんでした。もう一度タップしてください');
+    }
+  }, 2500);
 }
 
 micBtn.addEventListener('click', () => {
-  if(!recognition) return;
+  if(!speechSupported()) return;
   if(listening){
-    // 停止
-    listening = false;
-    micBtn.classList.remove('listening');
-    micHint.textContent = 'タップして連続音声入力開始';
-    if(recognizing){
-      recognition.stop();
-    }
+    stopListening();
   } else {
-    // 連続聞き取り開始
     listening = true;
+    startRetryCount = 0;
     heardBox.textContent = '';
-    try{
-      recognition.start();
-    }catch(e){
-      // already started edge case
-    }
+    startSession();
   }
 });
 
-setupRecognition();
+if(!speechSupported()){
+  noSpeechWarning.style.display = 'block';
+  micBtn.disabled = true;
+  micBtn.style.opacity = 0.5;
+}
 renderList();
 </script>
 
